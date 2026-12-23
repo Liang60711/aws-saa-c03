@@ -62,6 +62,90 @@
 - **Role switching**：Console 中切換角色，常見於多帳號管理。
 - 第三方存取你的帳號 → 用 Role + **External ID**（防止 confused deputy）。
 
+### AssumeRole 需要的權限（兩邊都要設定）
+以 user `alice` 要 assume `AdminRole` 為例：
+
+| Policy | 掛在誰身上 | 管什麼 | 範例內容 |
+|---|---|---|---|
+| **呼叫方的 permissions policy**（identity-based） | 呼叫方 `alice` | alice **能不能呼叫** `sts:AssumeRole` | `Allow sts:AssumeRole` on `arn:...:role/AdminRole` |
+| **Role 的 trust policy**（resource-based） | 被 assume 的 role | role **願不願意讓 alice 扮演** | `Principal: alice` + `Action: sts:AssumeRole` |
+| **Role 的 permissions policy** | 被 assume 的 role | 扮演成功後**能做什麼** | 例如 `AdministratorAccess` |
+
+- 前兩個決定**能不能 assume 成功**，第三個決定 **assume 之後的權限**。
+- **Permissions policy** 是統稱（授予權限的 policy），呼叫方和 role 身上都有，別搞混。
+- 一個 role 有 **1 份 trust policy** + **多份 permissions policy**。
+- 呼叫方本身是 role（role chaining）→ 看**呼叫方 role 的 permissions policy** 是否允許 `sts:AssumeRole`。
+
+| 情境 | 呼叫方的 permissions policy | Role trust policy |
+|---|---|---|
+| 跨帳號 | ✅ 必須 | ✅ 必須 |
+| 同帳號，trust policy 直接寫 user/role ARN | 不需要 | ✅ 必須 |
+| 同帳號，trust policy 寫 `arn:aws:iam::<帳號>:root` | ✅ 必須 | ✅ 必須 |
+
+> `:root` 是「信任整個帳號，由帳號自己的 IAM 決定誰能 assume」，不是只有 root user。
+
+- 把 role 交給 AWS 服務（EC2、Lambda、ECS）的人需要 **`iam:PassRole`**。
+- 傳入 session tags → 需要 `sts:TagSession`；設定 source identity → 需要 `sts:SetSourceIdentity`。
+
+### 誰可以呼叫 STS
+- IAM user、IAM role（**role chaining，新 session 最長 1 小時**）、AWS 服務、SAML/OIDC 外部身分、IAM Identity Center 使用者。
+- ❌ **Root user 不能 `AssumeRole`**。
+
+### STS API 與身分鏈
+```mermaid
+flowchart LR
+    A["IAM user access key"] -->|"AssumeRole"| R["role 的權限"]
+    A -->|"GetSessionToken（MFA）"| U["自己的權限"]
+    S["SAML assertion"] -->|"AssumeRoleWithSAML"| R
+    O["OIDC token"] -->|"AssumeRoleWithWebIdentity"| R
+    SSO["SSO 登入"] -->|"sso:GetRoleCredentials"| R
+    R --> T["臨時憑證<br/>ASIA... + SessionToken"]
+    U --> T
+    T -->|"SigV4 簽章"| API["呼叫 AWS API"]
+```
+- SAML / OIDC / SSO **不需要 AWS 憑證**，可以全程只用臨時憑證。
+- Access token ≠ access key：token 要先換成 access key 才能呼叫 API。
+- Role chaining 的 session **最長 1 小時**。
+
+### 請求流程
+```mermaid
+sequenceDiagram
+    participant Me as 我
+    participant STS
+    participant B as 資源（例如 S3）
+    Note over Me,STS: 請求 1（用自己的憑證簽章）
+    Me->>STS: sts:AssumeRole
+    STS->>STS: 驗證簽章 + 呼叫方 permissions policy + role trust policy
+    STS-->>Me: role 的臨時憑證
+    Note over Me,B: 請求 2（用 role 臨時憑證簽章）
+    Me->>B: s3:GetObject
+    B->>B: 驗證簽章 + role permissions policy + resource policy
+    B-->>Me: 結果
+```
+- **取得臨時憑證 ＝ 扮演角色**，都在請求 1 完成；驗證身分內建在每個請求中。
+
+```mermaid
+flowchart LR
+    Q{"有未過期的<br/>role 臨時憑證？"} -->|"有"| One["直接存取資源<br/>1 個請求"]
+    Q -->|"沒有"| Two["AssumeRole + 存取資源<br/>2 個請求"]
+    P["IAM user 本身有權限<br/>（同帳號 admin）"] --> One2["直接存取<br/>1 個請求"]
+```
+- 每個請求都即時評估權限；憑證外洩 → **Revoke active sessions**。
+
+### 「Profile」兩種意思
+- **CLI profile**（`~/.aws/config`）：只是設定檔，**不是身分**。
+  - 可放 IAM user 的 access key。
+  - 可設 `role_arn` + `source_profile`（+ `mfa_serial`）→ CLI 自動用 source 身分呼叫 `AssumeRole`。
+  - 可設 SSO（`aws sso login`），不需長期 key（**推薦**）。
+- **EC2 Instance Profile**：把 IAM role 掛到 EC2 的容器，程式透過 IMDS 自動取得臨時憑證，呼叫方是 EC2 服務。
+
+### 跨帳號：Resource-based policy vs AssumeRole
+| | Resource-based policy | AssumeRole |
+|---|---|---|
+| 身分 | **保留原本身分與權限** | **放棄原本權限**，只剩 role 的權限 |
+| 授權條件 | 呼叫方的 permissions policy + 資源的 resource-based policy **兩邊都允許** | 呼叫方的 permissions policy + role 的 trust policy |
+| 典型考題 | 「跨帳號複製資料，同時要存取自己帳號的資源」 | 「切換到另一個帳號操作多項服務」 |
+
 ## 5. 多帳號安全策略
 
 ### AWS Organizations
