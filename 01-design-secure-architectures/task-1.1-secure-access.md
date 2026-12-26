@@ -158,7 +158,9 @@ flowchart LR
 - 題目出現「快速建立符合最佳實務的多帳號環境」「自動治理新帳號」→ **Control Tower**。
 
 ### 其他
-- **AWS RAM (Resource Access Manager)**：跨帳號共享資源（例如 Transit Gateway、Subnet、Route 53 Resolver rules）。
+- **AWS RAM (Resource Access Manager)**：跨帳號共享資源的服務，由**資源擁有者帳號**設定分享；資源建一次，多帳號共用（Transit Gateway、Subnet、Route 53 Resolver rules）。
+  - 可分享給帳號、OU、Organization；擁有權不變。
+  - 網路資源共用 → RAM；S3 資料存取 → bucket policy。
 - 集中日誌帳號：Organization trail 把所有帳號的 CloudTrail 送到 log archive 帳號的 S3。
 
 ## 6. Federation 與身分服務
@@ -171,8 +173,33 @@ flowchart LR
 | Web / Mobile App 的終端使用者登入 | **Amazon Cognito** |
 
 ### Amazon Cognito
-- **User Pool**：使用者目錄，負責註冊/登入，發 JWT；可整合 Google/Facebook/SAML。可直接搭配 ALB / API Gateway 驗證。
-- **Identity Pool**：把已驗證（或訪客）身分換成 **AWS 臨時憑證**，讓 App 直接存取 S3/DynamoDB。
+- **目的**：幫 Web / Mobile App 處理**終端使用者（客戶）的會員系統**，不用自己寫註冊、登入、忘記密碼、Email/簡訊驗證、MFA、社群登入、token 管理，也不用自己處理讓 App 安全存取 AWS 資源。
+
+| | User Pool | Identity Pool |
+|---|---|---|
+| 解決的問題 | **你是誰**（登入） | **能用哪些 AWS 資源** |
+| 本質 | 使用者目錄（會員資料庫） | 把身分換成 AWS 臨時憑證（背後是 STS） |
+| 產出 | JWT | AccessKey + SecretKey + SessionToken |
+| 典型用途 | 登入後呼叫自己的 API（ALB / API Gateway 驗證 JWT） | App 直接存取 S3 / DynamoDB |
+| 訪客 | ✗ | ✓ 支援未登入訪客（給較小權限） |
+
+- 範例（照片分享 App）：
+  1. 用 Google 登入 → User Pool 發 JWT
+  2. 呼叫 API Gateway → 用 User Pool 驗證 JWT
+  3. JWT 交給 Identity Pool → 換到臨時憑證
+  4. 直接上傳到 S3，只能寫自己的資料夾 `s3://bucket/${cognito-identity.amazonaws.com:sub}/*`
+- 注意：ALB / API Gateway 驗證 JWT 是保護**自己的 API**；要存取 **AWS 資源**，必須經過 Identity Pool 換成臨時憑證。
+
+### Cognito vs IAM Identity Center
+| | Cognito | IAM Identity Center |
+|---|---|---|
+| 給誰用 | App 的**終端使用者 / 客戶**（可能上百萬人） | **公司員工**（workforce） |
+| 登入後去哪 | 你的 App | AWS Console / CLI（多帳號） |
+
+- 🔑 **考試關鍵字**：
+  - **mobile app / web app users / customers / sign-up / social login (Google, Facebook)** → Cognito User Pool
+  - **app 直接存取 S3 / DynamoDB / guest access / temporary AWS credentials for app users** → Cognito Identity Pool
+  - **workforce / employees / multiple accounts / SSO** → 不是 Cognito，是 IAM Identity Center
 
 ## 7. Resource Policies 何時用
 
