@@ -89,6 +89,16 @@ EC2 對外更新套件 → NAT Gateway (public subnet) → IGW
 | **IAM Access Analyzer** | 找出被分享到外部的資源、產生最小權限 policy |
 | **Amazon Cognito** | App 使用者的註冊、登入、存取控制 |
 
+### Inspector vs GuardDuty（易混淆）
+
+| | Inspector | GuardDuty |
+|---|---|---|
+| 比喻 | 健康檢查 | 監視器 |
+| 找什麼 | **弱點**（還沒出事） | **可疑行為**（正在發生） |
+| 關鍵字 | CVE、vulnerability、未修補軟體 | 惡意 IP、挖礦、憑證外洩、異常 API 呼叫 |
+
+> ⚠️ 看到 EC2 不要直接選 Inspector，兩者都會用在 EC2：問**弱點** → Inspector；問**行為** → GuardDuty。
+
 ## 7. Application Credentials 安全
 
 | | AWS Secrets Manager | SSM Parameter Store |
