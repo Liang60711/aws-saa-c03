@@ -1,96 +1,186 @@
 # Task 1.3：Determine appropriate data security controls
 
-## 1. 靜態加密（Encryption at Rest）— AWS KMS
+## 1. S3 加密（一層一層選）
 
-### KMS 金鑰類型
-| 類型 | 管理者 | 輪替 | Key policy 可改 | 費用 |
-|---|---|---|---|---|
-| AWS owned key | AWS（看不到） | AWS | 否 | 免費 |
-| AWS managed key (`aws/s3`, `aws/ebs`…) | AWS | 自動（每年） | **否** | 免月費，API 呼叫計費 |
-| **Customer managed key (CMK)** | 客戶 | 可開自動輪替（預設 1 年，可設 90–2560 天）或手動 | **可以** | 月費 + API |
+```mermaid
+flowchart TD
+    Q1{"誰加密？"} -->|客戶，上傳前| C["Client-side"]
+    Q1 -->|S3，收到後| Q2{"SSE：金鑰放哪？"}
+    Q2 -->|S3| S3["SSE-S3"]
+    Q2 -->|客戶自己| SC["SSE-C"]
+    Q2 -->|KMS| Q3{"SSE-KMS：哪種 KMS key？"}
+    Q3 -->|不用管| AM["AWS managed key"]
+    Q3 -->|要自訂| CMK["Customer managed key (CMK)"]
+```
 
-- 需要「控制誰能用金鑰」「跨帳號分享加密資料」「自訂輪替」→ **Customer managed key**。
-- **跨帳號分享加密的 EBS snapshot / AMI** → 必須用 CMK，並在 key policy 授權對方帳號（AWS managed key 不能分享）。
-- **Envelope encryption**：KMS 產生 data key 加密資料，data key 再用 KMS key 加密；KMS 直接加密上限 4 KB。
-- KMS key 是 **Region 範圍**；需要跨 Region → **Multi-Region keys**。
-- 刪除 KMS key 有 7–30 天等待期。
+### 第 1 層：誰加密
 
-### KMS Key Policy
-- 每個 KMS key 都有 key policy（resource-based），**是存取控制的主要依據**。
-- 需在 key policy 允許帳號後，IAM policy 才能生效。
-- 可用 **grants** 做臨時、程式化授權。
+| | Client-side | Server-side (SSE) |
+|---|---|---|
+| 誰加密 | **客戶**，上傳前 | **S3**，收到後 |
+| AWS 會接觸明文 | **✗** | ✓ |
 
-### AWS CloudHSM
-- **單一租戶**專屬硬體 HSM、FIPS 140-2 Level 3、**客戶完全掌控金鑰，AWS 無法存取**。
-- 題目出現「法規要求專屬 HSM」「客戶自行管理金鑰，AWS 不能碰」→ CloudHSM（或 KMS custom key store 背後接 CloudHSM）。
+### 第 2 層：SSE 的金鑰放哪
 
-### 各服務加密重點
-| 服務 | 重點 |
+| | SSE-S3 | SSE-KMS | SSE-C |
+|---|---|---|---|
+| 金鑰位置 | S3 管理 | KMS | **客戶自己保管**，每次請求提供 |
+| 讀取權限 | `s3:GetObject` | `s3:GetObject` + **`kms:Decrypt`** | `s3:GetObject` + 提供金鑰 |
+| 稽核金鑰使用 | ✗ | **✓** CloudTrail | ✗ |
+| 金鑰費用 | **不另收費** | KMS API 費用 | 不另收費 |
+| 關鍵字 | 預設、最省事 | 控制誰能解密、稽核 | AWS 不儲存金鑰、必須 HTTPS |
+
+- SSE-KMS 多一道關卡：只有 S3 讀取權限、沒有 `kms:Decrypt` → **打不開檔案**。
+- SSE-KMS 上傳需要 `kms:GenerateDataKey`。
+- SSE-KMS 大量讀寫 → 費用高 / throttling → **S3 Bucket Key**。
+- DSSE-KMS：SSE-KMS 的雙層加密版，法規要求時用。
+
+## 2. 金鑰管理
+
+### 服務比較：KMS vs CloudHSM
+
+| | KMS | CloudHSM |
+|---|---|---|
+| 硬體 | AWS 代管，共用 | **專屬硬體、single-tenant** |
+| 維運 | **最小** | 自行管理 HSM 叢集、使用者、金鑰 |
+| 金鑰控制 | 透過 KMS 管理 | **客戶完全掌控，AWS 無法存取** |
+| 費用 | 用量計費（CMK 另有月費） | 硬體按小時，貴 |
+
+- KMS custom key store：KMS 介面，背後接 CloudHSM。
+
+### KMS key 種類（第 3 層）
+
+| | AWS owned key | AWS managed key (`aws/s3`…) | **Customer managed key (CMK)** |
+|---|---|---|---|
+| 誰管理 | AWS（看不到） | AWS | **客戶** |
+| 改 key policy / 停用 / 刪除 | ✗ | ✗ | **✓** |
+| 跨帳號分享 | ✗ | ✗ | **✓** |
+| 輪替 | AWS 決定 | 自動，每年 | 可開自動（預設 1 年，90–2560 天）或手動 |
+| 費用 | 免費 | 免月費，API 計費 | 月費 + API |
+
+> ⚠️ CMK ≠ SSE-C：CMK 放在 **KMS**，客戶只是管理；SSE-C 的金鑰完全由客戶保管。
+
+### KMS 重點
+- **Key policy**：每把 key 都有，是存取控制的主要依據；key policy 允許帳號後，IAM policy 才生效。**Grants** 做臨時授權。
+- **Envelope encryption**：data key 加密資料，KMS key 加密 data key；KMS 直接加密上限 4 KB。
+- KMS key 是 **Region 範圍**；跨 Region 解密 → **Multi-Region key**。
+- 跨帳號分享加密的 snapshot / AMI → 用 **CMK**，並在 key policy 授權對方帳號。
+- 自動輪替：key ID 不變，舊資料仍可解密；imported key material **不支援自動輪替** → 建新 key，alias 指向新 key。
+- 刪除有 7–30 天等待期。
+
+## 3. 其他服務的靜態加密
+
+| 服務 | 何時能加密 | 既有未加密資料怎麼辦 |
+|---|---|---|
+| **EBS** | 建立時；可開 **encryption by default**（每個 Region 分別設定，不影響既有 volume） | snapshot → 加密複製 → 建新 volume |
+| **RDS** | **只能建立時** | snapshot → 加密複製 → restore 成新 DB |
+| EFS | 建立時 | 建新的加密 EFS，再搬資料 |
+| **DynamoDB** | 預設加密（AWS owned / managed / CMK 可選） | – |
+
+- RDS read replica 加密狀態跟 primary 一樣（未加密 primary 不能建加密 replica）。
+
+## 4. 傳輸加密（Encryption in Transit）
+
+### ACM 憑證
+
+| | ACM 簽發的公開憑證 | 匯入的第三方憑證 |
+|---|---|---|
+| 自動續約 | **✓**（建議 DNS 驗證） | **✗**，自行監控更新（到期事件、AWS Config rule） |
+
+- 可整合 ELB、CloudFront、API Gateway；ACM **不能直接部署到 EC2**。
+- **CloudFront 的憑證必須在 `us-east-1`**；ALB 的憑證與 ALB 同 Region。
+
+### 強制加密連線
+
+| 服務 | 做法 |
 |---|---|
-| **S3** | 預設 SSE-S3 加密；SSE-KMS（可稽核金鑰使用）；**DSSE-KMS**（雙層）；SSE-C（客戶提供金鑰，必須 HTTPS）；client-side encryption |
-| **EBS** | 建立時決定是否加密；可設定**帳號層級預設加密**；未加密 volume → snapshot → 複製時加密 → 建新 volume |
-| **RDS** | **只能在建立時**啟用加密；未加密 DB → snapshot → copy snapshot（加密）→ restore |
-| **DynamoDB** | 預設加密（AWS owned / managed / CMK 可選） |
-| EFS | 建立時啟用靜態加密；傳輸加密用 mount helper TLS |
+| S3 | bucket policy：`aws:SecureTransport = false` → deny |
+| CloudFront | Viewer Protocol Policy：Redirect HTTP to HTTPS |
+| ALB | HTTP listener redirect 到 HTTPS |
+| RDS | SSL/TLS 連線，參數強制（例如 `rds.force_ssl`） |
+| EFS | mount helper 使用 TLS |
 
-## 2. 傳輸加密（Encryption in Transit）
-- **AWS Certificate Manager (ACM)**：免費的公開 SSL/TLS 憑證、**自動續約**。
-  - 可整合：ELB、CloudFront、API Gateway 等。**不能直接裝在 EC2 上**（公開憑證不能匯出）。
-  - **CloudFront 用的 ACM 憑證必須在 us-east-1**。
-  - 匯入的第三方憑證**不會自動續約**，需要自行監控（ACM 會發到期事件，AWS Config rule 可檢查）。
-- 強制 HTTPS：
-  - S3 bucket policy 拒絕 `aws:SecureTransport = false`
-  - CloudFront Viewer Protocol Policy：Redirect HTTP to HTTPS
-  - ALB listener HTTP → redirect HTTPS
-- RDS：使用 SSL/TLS 連線；可用參數強制（例如 `rds.force_ssl`）。
+## 5. 資料保護
 
-## 3. Data Access & Governance
-- **S3 存取控制層次**：IAM policy、bucket policy、S3 Access Points、Block Public Access、VPC endpoint policy。
-- **S3 Object Lock**：WORM（Write Once Read Many）
-  - **Compliance mode**：任何人（含 root）在保留期內都不能刪改。
-  - **Governance mode**：有特殊權限的人可以覆寫。
-  - **Legal hold**：無期限保留，直到移除。
-- **S3 Glacier Vault Lock**：Glacier vault 的 WORM 政策，鎖定後不可變更。
-- **S3 Versioning + MFA Delete**：防止誤刪或惡意刪除。
-- **AWS Lake Formation**：資料湖的集中權限控管（欄位/列層級）。
-- **Amazon Macie**：自動分類與找出 S3 敏感資料（data classification）。
+### 誤刪後救回
 
-## 4. 資料保留與分類（Retention & Classification）
-- 用 **tags** 標記資料分類（例如 `Classification=Confidential`）。
-- **S3 Lifecycle**：自動轉儲存類別或過期刪除（滿足保留期政策）。
-- 法規要求保留 X 年且不可刪改 → **S3 Object Lock (Compliance mode)** 或 Glacier Vault Lock。
-- CloudWatch Logs 可設保留天數。
-
-## 5. Data Recovery、Backup、Replication
-| 需求 | 解法 |
+| 功能 | 對象 |
 |---|---|
-| 集中管理多服務備份、跨帳號/跨 Region 複製備份 | **AWS Backup**（backup plan、vault、**Backup Vault Lock** 防刪除） |
-| S3 跨 Region 複寫 | **S3 CRR**（需雙邊開 Versioning） |
-| S3 同 Region 複寫（例如複製 log 到另一帳號） | **S3 SRR** |
-| 已存在物件也要複寫 | **S3 Batch Replication** |
-| RDS 自動備份 | 保留 1–35 天、可 point-in-time restore |
-| RDS 跨 Region DR | Cross-Region read replica 或跨 Region 複製自動備份 / snapshot |
-| EBS | Snapshot（增量、存在 S3），可用 **Data Lifecycle Manager** 自動排程；**Recycle Bin** 防誤刪 |
-| DynamoDB | PITR（35 天內任意時間點）、on-demand backup、Global Tables |
+| **Versioning**（加 MFA Delete：永久刪除版本需 MFA） | S3 |
+| Recycle Bin | EBS snapshot、AMI |
 
-## 6. Compliance
-- **AWS Artifact**：下載 AWS 的合規報告（SOC、PCI、ISO）及簽署協議（BAA 等）。
-- **AWS Config**：持續評估資源設定是否合規、可自動修正（SSM Automation）。
-- **AWS Audit Manager**：持續收集稽核證據。
-- CloudTrail：
-  - 預設保留 90 天 event history；長期保存要建 **trail** 寫到 S3。
-  - 開啟 **log file integrity validation** 防竄改。
-  - Organization trail 收集所有帳號。
+### 保留期內不准刪（WORM）
 
-## 7. 金鑰輪替與憑證更新
-- KMS CMK：開啟 **automatic key rotation**（key ID 不變，舊資料仍可解密）。
-- 匯入金鑰材料（imported key material）的 KMS key **不支援自動輪替** → 手動輪替（建新 key，用 alias 指向新 key）。
-- Secrets Manager：自動輪替 DB 密碼。
-- ACM：公開憑證自動續約；匯入的要自己更新。
+| 功能 | 對象 |
+|---|---|
+| **S3 Object Lock** | S3 object |
+| Glacier Vault Lock | Glacier vault |
+| **Backup Vault Lock** | AWS Backup 的備份 |
+
+### Object Lock 保留模式
+
+| | Compliance | Governance |
+|---|---|---|
+| 誰能繞過 | **沒有人（含 root）** | 有特殊權限的人 |
+
+- **Legal hold**：與保留模式獨立，無期限，直到移除。
+
+## 6. 備份與複寫
+
+### 備份 / 還原
+
+| 服務 | 做法 |
+|---|---|
+| RDS | 自動備份 1–35 天，可 point-in-time restore |
+| **DynamoDB** | **PITR**（35 天內任意時間點）、on-demand backup |
+| EBS | Snapshot（增量），**Data Lifecycle Manager** 自動排程 |
+
+- 集中管理多種服務、跨帳號 / 跨 Region 複製備份 → **AWS Backup**。
+
+### 跨 Region
+
+| 服務 | 做法 |
+|---|---|
+| S3 | **CRR** |
+| RDS | Cross-Region read replica、複製自動備份 / snapshot |
+| DynamoDB | Global Tables |
+| EBS | 複製 snapshot |
+
+### S3 複寫
+
+| | CRR | SRR |
+|---|---|---|
+| 範圍 | 跨 Region | 同 Region（例如複製 log 到另一帳號） |
+
+- 雙邊都要開 Versioning；只複寫新物件，既有物件 → **S3 Batch Replication**。
+
+## 7. 資料治理
+
+- **存取控制**
+  - S3：IAM policy、bucket policy、Access Points、Block Public Access、VPC endpoint policy
+  - 資料湖（欄位 / 列層級）：**Lake Formation**
+- **分類**
+  - 找出 S3 敏感資料：**Macie**
+  - 標記資料：**Tags**（例如 `Classification=Confidential`）
+- **保留期限**
+  - S3：**Lifecycle** 自動轉儲存類別、過期刪除
+  - CloudWatch Logs：設定保留天數
+
+## 8. 合規與稽核
+
+| 服務 | 用途 |
+|---|---|
+| **CloudTrail** | **誰**呼叫了哪個 API |
+| **AWS Config** | 資源**設定**是否合規，可自動修正（SSM Automation） |
+| **Audit Manager** | 持續收集稽核證據 |
+| **Artifact** | 下載 **AWS 的**合規報告（SOC、PCI、ISO）、簽署協議（BAA） |
+
+- CloudTrail：預設保留 90 天；長期保存 → 建 **trail** 寫到 S3；**log file integrity validation** 防竄改；Organization trail 收集所有帳號。
 
 ## 考試陷阱速記
-- 「要知道誰在什麼時候用了金鑰（稽核）」→ SSE-KMS（CloudTrail 會記錄 KMS API 呼叫），不是 SSE-S3。
-- 大量 SSE-KMS 請求造成 KMS throttling / 成本高 → 開啟 **S3 Bucket Key**。
-- 「未加密的 RDS 要加密」→ 不能直接開，要 snapshot → copy 加密 → restore。
-- Read replica 的加密狀態跟 primary 一樣（未加密 primary 不能建加密 replica）。
-- 「防止任何人刪除備份，連 root 也不行」→ S3 Object Lock Compliance mode / AWS Backup Vault Lock (compliance mode)。
+- 稽核金鑰使用紀錄 → **SSE-KMS**，不是 SSE-S3。
+- 有 `s3:GetObject` 卻 Access Denied → 檢查 **`kms:Decrypt`**。
+- KMS 費用高 / throttling → **S3 Bucket Key**。
+- 自動輪替 DB 密碼 → **Secrets Manager**。
+- 未加密的 RDS 要加密 → 不能直接開，走 snapshot。
+- 連 root 都不能刪 → **Compliance mode**（S3 Object Lock / Backup Vault Lock）。
