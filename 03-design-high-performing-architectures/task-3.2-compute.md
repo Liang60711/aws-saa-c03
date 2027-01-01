@@ -69,6 +69,17 @@
 - **Cooldown / instance warmup**：避免剛擴展完又連續觸發。
 - 開機太慢 → 使用 **Golden AMI** 或 **Warm pools**。
 
+### Target Tracking
+- 設定目標值（例如平均 CPU 50%），ASG 自動加減機器維持；CloudWatch alarm 自動建立。
+- 指標須隨機器數反向變動（加機器 → 數值下降）：
+  - 適合：平均 CPU、`ALBRequestCountPerTarget`、backlog per instance
+  - 不適合：ALB 總請求數、queue 訊息總數
+- I/O 等待型工作（等外部 API、DB）：CPU 低但工作堆積 → 不用 CPU 當指標。
+
+**考試關鍵字**
+- 維持 CPU 在某百分比、設定最簡單 → Target tracking
+- SQS 訊息堆積、CPU 很低、沒有 scale out → 改用 **backlog per instance**
+
 ## 5. Lambda 效能調校
 - **記憶體 128 MB–10,240 MB；CPU 與記憶體成比例** → CPU 密集的函式增加記憶體可以變快（且可能總成本更低）。
 - 最長 15 分鐘、/tmp 暫存最多 10 GB。

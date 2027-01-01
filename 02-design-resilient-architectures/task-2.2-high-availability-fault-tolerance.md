@@ -42,6 +42,10 @@
 - 連線池（connection pooling），減少 DB 連線數 → 適合 **Lambda 大量短連線**造成 DB 連線耗盡。
 - **縮短 failover 時間**（最多約 66%），應用不需處理 DNS 變更。
 - 可強制 IAM 驗證、憑證放 Secrets Manager。
+- 位於應用與 DB 之間，應用改連 Proxy endpoint，程式幾乎不用改。
+- 只能從 VPC 內存取，不能公開到外網。
+- 不快取查詢結果：重複查詢 → ElastiCache；讀取量大 → Read Replica。
+- 關鍵字：`too many connections`、Lambda + RDS、頻繁開關連線、縮短 failover 且不改程式 → RDS Proxy。
 
 ### DynamoDB
 - 自動跨 3 AZ。
@@ -76,6 +80,23 @@
 - **RTO (Recovery Time Objective)**：可接受**停機多久**（跟恢復速度有關）。
 - **AWS Elastic Disaster Recovery (DRS)**：持續區塊層級複寫地端/雲端伺服器到 AWS，RPO 秒級、RTO 分鐘級，適合 **legacy 應用不能改程式** 的情況。
 - 備援環境別忘了 **Service Quotas**：DR Region 要先申請好足夠的配額（例如 EC2 vCPU 數），否則災難時開不出機器。
+
+### AWS Elastic Disaster Recovery（DRS）
+```
+來源伺服器（裝 agent）→ 持續複寫 → Staging area（小型 EC2 + EBS）
+                                         │ 演練 / failover
+                                         └→ 啟動完整規格 EC2
+```
+- 來源：地端、其他雲、EC2（跨 Region / 跨 AZ）。
+- 平常只付 staging area 與 DRS 費用，完整規格 EC2 在演練或 failover 時才啟動。
+- 可還原到過去時間點（例如勒索軟體感染前）；來源修復後可 failback。
+
+| | DRS | AWS Backup | AWS MGN |
+|---|---|---|---|
+| 用途 | 災難備援 | 集中管理備份、保留政策 | 一次性搬遷（lift-and-shift） |
+| 複寫 | 持續 | 定期為主 | 持續，切換後結束 |
+
+- 關鍵字：地端 / legacy 伺服器、不改程式、RPO 秒級 + RTO 分鐘級、低成本 → DRS。
 
 ## 6. Auto Scaling 與 Immutable Infrastructure
 - **Auto Scaling Group (ASG)**：min / desired / max；跨多 AZ；health check 可用 EC2 或 **ELB health check**（建議搭 ELB 時用 ELB health check）。

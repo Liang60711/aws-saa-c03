@@ -28,6 +28,23 @@
 - **Delay queue**：訊息延遲 0–15 分鐘才可見。
 - Auto Scaling 依 **SQS queue 長度（ApproximateNumberOfMessagesVisible / backlog per instance）** 擴展消費者 EC2。
 
+#### SQS 訊息生命週期
+```mermaid
+flowchart TD
+    P["Producer 送出訊息"] --> D["延遲中，收不到<br/>Delay queue 0–15 分鐘"]
+    D -->|"delay 結束（預設 0 秒）"| V["可見，等待取走<br/>Standard / FIFO 決定順序"]
+    V -->|"Consumer 取走（Long polling 等訊息）"| H["處理中，對其他 consumer 隱藏<br/>Visibility timeout 倒數"]
+    H -->|"處理完成 → DeleteMessage"| X["訊息刪除"]
+    H -->|"timeout 到期仍未刪除"| R{"取走次數已達<br/>maxReceiveCount？"}
+    R -->|"否"| V
+    R -->|"是（有設 DLQ）"| Q["Dead-letter queue"]
+```
+
+- Delay queue：取走**前**隱藏；Visibility timeout：取走**後**隱藏。
+- 取走 ≠ 刪除：consumer 須呼叫 `DeleteMessage`，否則 timeout 到期後重新可見。
+- Visibility timeout 與 DLQ：每次逾時未刪 → 重新取走、次數累加 → 超過 `maxReceiveCount` 進 DLQ。
+- 超過保留期限（預設 4 天）→ 不論是否處理過，自動刪除。
+
 ### SNS + SQS Fan-out
 ```
 Producer → SNS Topic → SQS Queue A → 服務 A
@@ -80,6 +97,39 @@ Producer → SNS Topic → SQS Queue A → 服務 A
 - **Cross-zone load balancing**：ALB 預設開（免費）；NLB 預設關（開了要收跨 AZ 費用）。
 - **Connection draining / deregistration delay**：下線前讓進行中的請求完成（詳見下方）。
 - Health check 失敗 → 不再送流量給該 target。
+
+### ELB Health Check
+| | EC2 status check | ELB health check |
+|---|---|---|
+| 檢查對象 | 機器、底層硬體 | 應用程式是否正常回應 |
+| 應用程式當掉但 EC2 仍在執行 | 偵測不到 | 偵測得到（HTTP/HTTPS） |
+| ASG 採用 | 預設 | **需手動啟用** |
+
+- ALB：HTTP/HTTPS，檢查指定路徑（例如 `/health`），預設回 `200` 為健康。
+- NLB：TCP / HTTP / HTTPS；TCP 只確認 port 可連，偵測不到 5xx。
+- ELB 只停止送流量，**替換機器由 ASG 負責**。
+- **Health check grace period**（ASG 設定）：新機器啟動後，暫不因檢查失敗而被替換的時間。
+- `/health` 避免檢查共用依賴（例如 DB）：DB 短暫斷線 → 全部 unhealthy → ASG 整批替換。
+
+**考試關鍵字**
+- ALB 標記 unhealthy，ASG 卻沒替換 → ASG 啟用 **ELB health check**
+- 新機器剛啟動就不斷被終止 → 調長 **health check grace period**
+- NLB 後面的應用程式出錯沒被發現 → TCP 檢查改成 HTTP/HTTPS
+
+### Gateway Load Balancer（GWLB）
+- 用途：流量透明地導到第三方檢查設備（防火牆、IDS/IPS），應用程式不用改。
+- GWLB 只負責轉送與分流，檢查由後端設備執行；設備可水平擴展，故障自動避開。
+- **GWLB Endpoint**：流量入口，由 route table 指向；設備可集中在獨立 VPC，供多個 VPC 共用。
+- 協定：**GENEVE，port 6081**。
+
+```
+Internet → IGW → GWLB Endpoint → GWLB → 防火牆設備
+                      │  ↑                  │
+                      │  └──── 檢查後返回 ───┘
+                      └→ 應用程式
+```
+
+- 關鍵字：第三方 virtual appliance、transparent 流量檢查 → GWLB；AWS 託管防火牆 → Network Firewall；SQL Injection / XSS → WAF。
 
 ### Deregistration Delay（Connection Draining）
 **一句話**：target 要從 Load Balancer 移除時，**不要立刻切斷**，先停止送「新」請求，再給「進行中」的請求一段時間跑完。
@@ -155,6 +205,24 @@ Route 53 → CloudFront → ALB → Auto Scaling Group (EC2, 跨多 AZ)
 - **AWS Transfer Family**：託管 **SFTP / FTPS / FTP / AS2**，後端是 S3 或 EFS。題目：「合作夥伴用 SFTP 上傳檔案，不想管伺服器」→ Transfer Family。
 - **AWS Step Functions**：編排多個 Lambda / 服務，有視覺化流程、內建重試；Standard（長時間，最長 1 年）vs Express（高量、短時間）。
 - **AWS Batch**：批次運算，自動管理 EC2 / Spot / Fargate 資源。
+
+### Step Functions：Standard vs Express
+| | Standard | Express |
+|---|---|---|
+| 最長時間 | **1 年** | **5 分鐘** |
+| 執行保證 | **exactly-once** | 非同步：at-least-once；同步：at-most-once |
+| 計費 | 狀態轉換次數 | 執行次數、時間、記憶體 |
+| 執行紀錄 | 主控台可查每一步 | 需送 CloudWatch Logs |
+| 人工審核（callback） | 支援 | 不支援 |
+
+- Express 非同步可能重複執行 → 動作須冪等。
+- 建立後不能轉換類型，需重建。
+- 可混用：Standard 管整體流程，量大且短的步驟交給 Express。
+
+**考試關鍵字**
+- 長時間執行、人工審核、不可重複（例如扣款）、稽核紀錄 → Standard
+- 高流量、短時間、IoT / 串流資料處理、省成本 → Express
+- API Gateway 呼叫後需立即取得結果 → Synchronous Express
 
 ## 考試陷阱速記
 - 「突發流量造成後端過載 / 訂單不能遺失」→ 前面加 **SQS** 緩衝。
