@@ -13,19 +13,20 @@
 | Egress-only IGW | IPv6 版本的「只出不進」 |
 | Bastion host | 放 public subnet 的跳板機（現在更推薦用 **SSM Session Manager**，不用開 22 port） |
 
-### Security Group vs Network ACL（必考）
+### Security Group vs Network ACL vs Network Firewall（必考）
 
-| | Security Group | Network ACL |
-|---|---|---|
-| 作用層級 | ENI / instance | Subnet |
-| 狀態 | **Stateful**（回應流量自動允許） | **Stateless**（進出都要設規則，含 ephemeral ports 1024-65535） |
-| 規則 | **只有 Allow** | Allow + **Deny** |
-| 評估 | 全部規則一起評估 | **依編號由小到大**，第一個符合就套用 |
-| 可參照 | 其他 Security Group ID | 只能用 CIDR |
-| 預設 | 拒絕所有 inbound、允許所有 outbound | 預設 NACL 全部允許 |
+| | Security Group | Network ACL | Network Firewall |
+|---|---|---|---|
+| 作用層級 | ENI / instance | Subnet | VPC（route table 導流量經過） |
+| 狀態 | **Stateful**（回應流量自動允許） | **Stateless**（進出都要設規則，含 ephemeral ports 1024-65535） | **Stateful**（也支援 stateless 規則） |
+| 規則 | **只有 Allow** | Allow + **Deny** | Allow + Deny，可過濾**網域**、IDS/IPS |
+| 評估 | 全部規則一起評估 | **依編號由小到大**，第一個符合就套用 | 先 stateless 規則，再 stateful 規則 |
+| 可參照 | 其他 Security Group ID | 只能用 CIDR | CIDR、**網域**（例如 `*.example.com`） |
+| 預設 | 拒絕所有 inbound、允許所有 outbound | 預設 NACL 全部允許 | 需自行建立，依 firewall policy |
 
 > 「封鎖某個特定惡意 IP」→ **NACL Deny**（SG 不能 Deny）。
 > 「只允許 App 層存取 DB」→ DB 的 SG inbound 來源設為 **App 層的 SG ID**。
+> 「outbound 只允許特定網域」→ **Network Firewall**（SG / NACL 不能填網域）。
 
 ### 三層式架構範例
 ```
